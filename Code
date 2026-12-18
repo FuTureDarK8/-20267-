@@ -1,0 +1,479 @@
+using System.Data;
+using System.Text.Json;
+using System.Security.Cryptography;
+using Microsoft.Data.SqlClient;
+
+namespace RailwayBooking;
+
+internal sealed record User(int Id, string Name, string Role)
+{
+    public bool IsAdmin => Role == "Admin";
+}
+
+internal sealed record Lookup(int Id, string Name);
+internal sealed record SeatMap(short Capacity, HashSet<short> Taken);
+internal sealed record TripDraft(int Train, int From, int To, DateTime Departure, DateTime Arrival, decimal Price);
+
+internal sealed class RailwayRepository(string server, bool trustServerCertificate)
+{
+    private readonly string connectionString = new SqlConnectionStringBuilder
+    {
+        DataSource = server,
+        InitialCatalog = "БилетыБроньПО",
+        IntegratedSecurity = true,
+        TrustServerCertificate = trustServerCertificate,
+        ConnectTimeout = 5
+    }.ConnectionString;
+
+    public async Task<User?> SignInAsync(string login, string password)
+    {
+        using var connection = new SqlConnection(connectionString);
+        using var command = new SqlCommand("""
+            SELECT UserId, FullName, Role, PasswordSalt, PasswordHash
+            FROM dbo.[Пользователи] WHERE Login = @login;
+            """, connection);
+        command.Parameters.Add("@login", SqlDbType.NVarChar, 40).Value = login;
+        await connection.OpenAsync();
+        using var reader = await command.ExecuteReaderAsync();
+        if (!await reader.ReadAsync())
+            return null;
+
+        var actual = Rfc2898DeriveBytes.Pbkdf2(
+            password, (byte[])reader["PasswordSalt"], 120000, HashAlgorithmName.SHA256, 32);
+        return CryptographicOperations.FixedTimeEquals(actual, (byte[])reader["PasswordHash"])
+            ? new User(reader.GetInt32(0), reader.GetString(1), reader.GetString(2))
+            : null;
+    }
+
+    public Task<List<Lookup>> StationsAsync() =>
+        LookupsAsync("SELECT StationId, Name FROM dbo.[Станции] ORDER BY Name;");
+
+    public Task<List<Lookup>> TrainsAsync() =>
+        LookupsAsync("SELECT TrainId, TrainNumber FROM dbo.[Поезда] ORDER BY TrainNumber;");
+
+    public Task<DataTable> TrainDirectoryAsync(User user)
+    {
+        RequireAdmin(user);
+        return ReadTableAsync("SELECT TrainNumber AS [Поезд], SeatCount AS [Количество мест] FROM dbo.[Поезда] ORDER BY TrainNumber;");
+    }
+
+    private async Task<List<Lookup>> LookupsAsync(string sql)
+    {
+        var table = await ReadTableAsync(sql);
+        return table.Rows.Cast<DataRow>()
+            .Select(row => new Lookup((int)row[0], (string)row[1]))
+            .ToList();
+    }
+
+    private const string TripColumns = """
+        SELECT t.TripId, n.TrainNumber AS [Поезд], s.Name AS [Откуда], a.Name AS [Куда],
+               t.DepartureAt AS [Отправление], t.ArrivalAt AS [Прибытие], t.Price AS [Цена, ₽],
+               n.SeatCount - (SELECT COUNT(*) FROM dbo.[Бронирования] b
+                   WHERE b.TripId = t.TripId AND b.CancelledAt IS NULL) AS [Свободно мест],
+               CASE WHEN t.CancelledAt IS NOT NULL THEN N'Отменён'
+                    WHEN t.DepartureAt <= SYSDATETIME() THEN N'Отправился' ELSE N'Запланирован' END AS [Статус]
+        FROM dbo.[Рейсы] t
+        JOIN dbo.[Поезда] n ON n.TrainId = t.TrainId
+        JOIN dbo.[Станции] s ON s.StationId = t.DepartureStationId
+        JOIN dbo.[Станции] a ON a.StationId = t.ArrivalStationId
+        """;
+
+    public Task<DataTable> SearchTripsAsync(int from, int to, DateTime date) =>
+        ReadTableAsync(TripColumns + """
+
+            WHERE t.DepartureStationId = @from AND t.ArrivalStationId = @to
+              AND t.DepartureAt >= @date AND t.DepartureAt < DATEADD(day, 1, @date)
+              AND t.DepartureAt > SYSDATETIME() AND t.CancelledAt IS NULL
+            ORDER BY t.DepartureAt;
+            """, Int("@from", from), Int("@to", to), new("@date", SqlDbType.Date) { Value = date.Date });
+
+    public Task<DataTable> AllTripsAsync(User user)
+    {
+        RequireAdmin(user);
+        return ReadTableAsync(TripColumns + "\nORDER BY t.DepartureAt;");
+    }
+
+    public async Task<SeatMap?> SeatMapAsync(int trip)
+    {
+        var table = await ReadTableAsync("""
+            SELECT n.SeatCount, b.SeatNumber
+            FROM dbo.[Рейсы] t JOIN dbo.[Поезда] n ON n.TrainId = t.TrainId
+            LEFT JOIN dbo.[Бронирования] b ON b.TripId = t.TripId AND b.CancelledAt IS NULL
+            WHERE t.TripId = @trip AND t.DepartureAt > SYSDATETIME() AND t.CancelledAt IS NULL;
+            """, Int("@trip", trip));
+        if (table.Rows.Count == 0)
+            return null;
+
+        var taken = table.Rows.Cast<DataRow>()
+            .Where(row => !row.IsNull("SeatNumber"))
+            .Select(row => row.Field<short>("SeatNumber")).ToHashSet();
+        return new SeatMap(table.Rows[0].Field<short>("SeatCount"), taken);
+    }
+
+    public async Task<int> BookSeatsAsync(User user, int trip, IReadOnlyList<BookingPassenger> passengers, decimal price)
+    {
+        RequirePassenger(user);
+        if (passengers.Count is < 1 or > 6 || passengers.Select(p => p.SeatNumber).Distinct().Count() != passengers.Count)
+            throw new InvalidOperationException("Выберите от одного до шести мест.");
+
+        try
+        {
+            return await WriteIdAsync("""
+                SET XACT_ABORT ON;
+                BEGIN TRAN;
+                DECLARE @capacity smallint, @currentPrice decimal(10,2);
+                SELECT @capacity = n.SeatCount, @currentPrice = t.Price
+                FROM dbo.[Рейсы] t WITH (UPDLOCK, HOLDLOCK)
+                JOIN dbo.[Поезда] n ON n.TrainId = t.TrainId
+                WHERE t.TripId = @trip AND t.DepartureAt > SYSDATETIME() AND t.CancelledAt IS NULL;
+
+                IF @capacity IS NULL OR @currentPrice <> @price
+                BEGIN
+                    ROLLBACK;
+                    RETURN;
+                END;
+
+                DECLARE @selected TABLE (
+                    SeatNumber smallint PRIMARY KEY,
+                    FullName nvarchar(150) NOT NULL,
+                    BirthDate date NOT NULL,
+                    DocumentKind tinyint NOT NULL,
+                    DocumentLast4 char(4) NOT NULL
+                );
+                INSERT @selected (SeatNumber, FullName, BirthDate, DocumentKind, DocumentLast4)
+                SELECT SeatNumber, FullName, BirthDate, DocumentKind, DocumentLast4
+                FROM OPENJSON(@passengers)
+                WITH (
+                    SeatNumber smallint,
+                    FullName nvarchar(150),
+                    BirthDate date,
+                    DocumentKind tinyint,
+                    DocumentLast4 char(4)
+                );
+
+                IF EXISTS (SELECT 1 FROM @selected WHERE SeatNumber NOT BETWEEN 1 AND @capacity)
+                BEGIN
+                    ROLLBACK;
+                    RETURN;
+                END;
+
+                INSERT dbo.[Бронирования]
+                    (UserId, TripId, SeatNumber, BookedPrice, PassengerName, PassengerBirthDate,
+                     PassengerDocumentKind, PassengerDocumentLast4)
+                SELECT @user, @trip, SeatNumber, @currentPrice, FullName, BirthDate, DocumentKind, DocumentLast4
+                FROM @selected;
+
+                DECLARE @count int = @@ROWCOUNT;
+                COMMIT;
+                SELECT @count;
+                """, Int("@user", user.Id), Int("@trip", trip),
+                new("@passengers", SqlDbType.NVarChar, -1) { Value = JsonSerializer.Serialize(passengers) },
+                Money("@price", price))
+                ?? throw new InvalidOperationException("Рейс недоступен или тариф изменился. Обновите результаты поиска.");
+        }
+        catch (SqlException ex) when (ex.Number is 2601 or 2627)
+        {
+            throw new InvalidOperationException("Одно из мест уже занято. Выберите места заново.", ex);
+        }
+    }
+
+    public async Task<bool> ChangePriceAsync(User user, int trip, decimal price)
+    {
+        RequireAdmin(user);
+        return await WriteIdAsync("""
+            UPDATE dbo.[Рейсы] SET Price = @price OUTPUT inserted.TripId
+            WHERE TripId = @trip AND CancelledAt IS NULL AND DepartureAt > SYSDATETIME();
+            """, Int("@trip", trip), Money("@price", price)) is not null;
+    }
+
+    public async Task<int?> CancelTripAsync(User user, int trip)
+    {
+        RequireAdmin(user);
+        return await WriteIdAsync("""
+            SET XACT_ABORT ON;
+            BEGIN TRAN;
+            DECLARE @now datetime2(0) = SYSDATETIME();
+            UPDATE dbo.[Рейсы] SET CancelledAt = @now
+            WHERE TripId = @trip AND CancelledAt IS NULL AND DepartureAt > SYSDATETIME();
+            IF @@ROWCOUNT = 0
+            BEGIN
+                ROLLBACK;
+                RETURN;
+            END;
+
+            UPDATE dbo.[Бронирования] SET CancelledAt = @now
+            WHERE TripId = @trip AND CancelledAt IS NULL;
+            DECLARE @count int = @@ROWCOUNT;
+            COMMIT;
+            SELECT @count;
+            """, Int("@trip", trip));
+    }
+
+    public Task<DataTable> BookingRegisterAsync(User user)
+    {
+        RequireAdmin(user);
+        return ReadTableAsync("""
+            SELECT b.BookingId AS [Номер брони], COALESCE(b.PassengerName, u.FullName) AS [Пассажир], n.TrainNumber AS [Поезд],
+                   s.Name AS [Откуда], a.Name AS [Куда], t.DepartureAt AS [Отправление],
+                   b.SeatNumber AS [Место], b.BookedPrice AS [Цена, ₽], b.BookedAt AS [Создана],
+                   CASE WHEN t.CancelledAt IS NOT NULL AND t.CancelledAt = b.CancelledAt THEN N'Рейс отменён'
+                        WHEN b.CancelledAt IS NOT NULL THEN N'Отменена'
+                        WHEN t.DepartureAt <= SYSDATETIME() THEN N'Поезд отправился'
+                        ELSE N'Активна' END AS [Статус]
+            FROM dbo.[Бронирования] b
+            JOIN dbo.[Пользователи] u ON u.UserId = b.UserId
+            JOIN dbo.[Рейсы] t ON t.TripId = b.TripId
+            JOIN dbo.[Поезда] n ON n.TrainId = t.TrainId
+            JOIN dbo.[Станции] s ON s.StationId = t.DepartureStationId
+            JOIN dbo.[Станции] a ON a.StationId = t.ArrivalStationId
+            ORDER BY b.BookingId DESC;
+            """);
+    }
+
+    private static SqlParameter Money(string name, decimal value) =>
+        new(name, SqlDbType.Decimal) { Precision = 10, Scale = 2, Value = value };
+
+    public Task<DataTable> MyBookingsAsync(User user)
+    {
+        RequirePassenger(user);
+        return ReadTableAsync("""
+            SELECT b.BookingId, b.BookingId AS [Номер брони], COALESCE(b.PassengerName, u.FullName) AS [Пассажир],
+                   b.PassengerDocumentKind AS DocumentKind, b.PassengerDocumentLast4 AS DocumentLast4,
+                   n.TrainNumber AS [Поезд],
+                   s.Name AS [Откуда], a.Name AS [Куда], t.DepartureAt AS [Отправление],
+                   b.SeatNumber AS [Место], b.BookedPrice AS [Цена, ₽], b.BookedAt AS [Создана],
+                   CASE WHEN t.CancelledAt IS NOT NULL AND t.CancelledAt = b.CancelledAt THEN N'Рейс отменён'
+                        WHEN b.CancelledAt IS NOT NULL THEN N'Отменена'
+                        WHEN t.DepartureAt <= SYSDATETIME() THEN N'Поезд отправился'
+                        ELSE N'Активна' END AS [Статус]
+            FROM dbo.[Бронирования] b
+            JOIN dbo.[Пользователи] u ON u.UserId = b.UserId
+            JOIN dbo.[Рейсы] t ON t.TripId = b.TripId
+            JOIN dbo.[Поезда] n ON n.TrainId = t.TrainId
+            JOIN dbo.[Станции] s ON s.StationId = t.DepartureStationId
+            JOIN dbo.[Станции] a ON a.StationId = t.ArrivalStationId
+            WHERE b.UserId = @user ORDER BY b.BookingId DESC;
+            """, Int("@user", user.Id));
+    }
+
+    public async Task<bool> CancelAsync(User user, int booking)
+    {
+        RequirePassenger(user);
+        return await WriteIdAsync("""
+            SET XACT_ABORT ON;
+            BEGIN TRAN;
+            DECLARE @trip int = (SELECT TripId FROM dbo.[Бронирования]
+                                 WHERE BookingId = @booking AND UserId = @user);
+            IF NOT EXISTS (SELECT 1 FROM dbo.[Рейсы] WITH (UPDLOCK, HOLDLOCK)
+                           WHERE TripId = @trip AND CancelledAt IS NULL AND DepartureAt > SYSDATETIME())
+            BEGIN
+                ROLLBACK;
+                RETURN;
+            END;
+
+            UPDATE dbo.[Бронирования]
+            SET CancelledAt = CASE WHEN SYSDATETIME() < BookedAt THEN BookedAt ELSE SYSDATETIME() END
+            WHERE BookingId = @booking AND UserId = @user AND CancelledAt IS NULL;
+            DECLARE @result int = CASE WHEN @@ROWCOUNT = 1 THEN @booking END;
+            COMMIT;
+            SELECT @result;
+            """, Int("@booking", booking), Int("@user", user.Id)) is not null;
+    }
+
+    public async Task<int> AddTripAsync(User user, TripDraft trip)
+    {
+        RequireAdmin(user);
+        if (trip.From == trip.To || trip.Arrival <= trip.Departure || trip.Price <= 0)
+            throw new InvalidOperationException("Проверьте станции, время и стоимость рейса.");
+
+        return await WriteIdAsync("""
+            SET XACT_ABORT ON;
+            DECLARE @created TABLE (TripId int);
+            BEGIN TRAN;
+            INSERT dbo.[Рейсы] (TrainId, DepartureStationId, ArrivalStationId, DepartureAt, ArrivalAt, Price)
+            OUTPUT inserted.TripId INTO @created
+            SELECT @train, @from, @to, @departure, @arrival, @price
+            WHERE @departure > SYSDATETIME()
+              AND NOT EXISTS (
+                 SELECT 1 FROM dbo.[Рейсы] WITH (UPDLOCK, HOLDLOCK)
+                 WHERE TrainId = @train AND (DepartureAt = @departure
+                     OR (CancelledAt IS NULL AND DepartureAt < @arrival AND ArrivalAt > @departure))
+              );
+            COMMIT;
+            SELECT TripId FROM @created;
+            """, Int("@train", trip.Train), Int("@from", trip.From), Int("@to", trip.To),
+            new("@departure", SqlDbType.DateTime2) { Scale = 0, Value = trip.Departure },
+            new("@arrival", SqlDbType.DateTime2) { Scale = 0, Value = trip.Arrival },
+            new("@price", SqlDbType.Decimal) { Precision = 10, Scale = 2, Value = trip.Price })
+            ?? throw new InvalidOperationException("На это время уже назначен рейс, поезд занят или время отправления прошло.");
+    }
+
+    private static void RequireAdmin(User user)
+    {
+        if (!user.IsAdmin)
+            throw new InvalidOperationException("Действие доступно администратору.");
+    }
+
+    private static void RequirePassenger(User user)
+    {
+        if (user.Role != "Passenger")
+            throw new InvalidOperationException("Действие доступно пассажиру.");
+    }
+
+    private static SqlParameter Int(string name, int value) => new(name, SqlDbType.Int) { Value = value };
+
+    private async Task<DataTable> ReadTableAsync(string sql, params SqlParameter[] parameters)
+    {
+        using var connection = new SqlConnection(connectionString);
+        using var command = new SqlCommand(sql, connection);
+        command.Parameters.AddRange(parameters);
+        await connection.OpenAsync();
+        using var reader = await command.ExecuteReaderAsync();
+        var table = new DataTable();
+        table.Load(reader);
+        return table;
+    }
+
+    private async Task<int?> WriteIdAsync(string sql, params SqlParameter[] parameters)
+    {
+        using var connection = new SqlConnection(connectionString);
+        const string sessionOptions = """
+            SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT,
+                CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON;
+            SET NUMERIC_ROUNDABORT OFF;
+
+            """;
+        using var command = new SqlCommand(sessionOptions + sql, connection);
+        command.Parameters.AddRange(parameters);
+        await connection.OpenAsync();
+        return await command.ExecuteScalarAsync() is int id ? id : null;
+    }
+}
+
+
+
+namespace RailwayBooking;
+
+internal static class Program
+{
+    [STAThread]
+    private static void Main()
+    {
+        ApplicationConfiguration.Initialize();
+        Application.Run(new LoginForm());
+    }
+}
+
+
+
+sing System.Data;
+using System.Globalization;
+using System.Text;
+using Microsoft.Data.SqlClient;
+
+namespace RailwayBooking;
+
+internal static class WorkspaceUi
+{
+    internal static readonly Color Navy = Color.FromArgb(24, 35, 51);
+    internal static readonly Color Wine = Color.FromArgb(142, 35, 50);
+    internal static readonly CultureInfo Russian = CultureInfo.GetCultureInfo("ru-RU");
+
+    internal static void Switch(Label title, Button active, Panel page, params (Button Button, Panel Page)[] sections)
+    {
+        title.Text = active.Text;
+        foreach (var section in sections)
+        {
+            section.Page.Visible = section.Page == page;
+            section.Button.BackColor = section.Button == active ? Wine : Navy;
+        }
+    }
+
+    internal static void StyleGrid(DataGridView grid)
+    {
+        grid.EnableHeadersVisualStyles = false;
+        grid.ColumnHeadersHeight = 42;
+        grid.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(222, 230, 240);
+        grid.ColumnHeadersDefaultCellStyle.ForeColor = Navy;
+        grid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.True;
+        grid.DefaultCellStyle.ForeColor = Navy;
+        grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(205, 223, 242);
+        grid.DefaultCellStyle.SelectionForeColor = Navy;
+        grid.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(245, 248, 252);
+        grid.RowTemplate.Height = 36;
+        grid.GridColor = Color.FromArgb(230, 235, 242);
+    }
+
+    internal static void Bind(DataGridView grid, object rows, params string[] hidden)
+    {
+        grid.DataSource = rows;
+        foreach (DataGridViewColumn column in grid.Columns)
+        {
+            column.Visible = !hidden.Contains(column.Name);
+            if (column.ValueType == typeof(DateTime))
+                column.DefaultCellStyle.Format = "dd.MM.yyyy HH:mm";
+            if (column.ValueType == typeof(decimal))
+                column.DefaultCellStyle.Format = "N2";
+        }
+    }
+
+    internal static void Lookup(ComboBox combo, IEnumerable<Lookup> entries)
+    {
+        combo.DisplayMember = nameof(RailwayBooking.Lookup.Name);
+        combo.ValueMember = nameof(RailwayBooking.Lookup.Id);
+        combo.DataSource = entries.ToList();
+    }
+
+    internal static DataRow? Selected(DataGridView grid) =>
+        (grid.CurrentRow?.DataBoundItem as DataRowView)?.Row;
+
+    internal static bool Matches(DataRow row, string status, string query, params string[] fields) =>
+        (status == "Все" || Equals(row["Статус"], status)) &&
+        (query.Length == 0 || fields.Any(field =>
+            Convert.ToString(row[field], Russian)?.Contains(query, StringComparison.CurrentCultureIgnoreCase) == true));
+
+    internal static DataTable Filter(DataTable source, IEnumerable<DataRow> rows)
+    {
+        var result = source.Clone();
+        foreach (DataRow row in rows)
+            result.ImportRow(row);
+        return result;
+    }
+
+    internal static async Task RunAsync(Form form, Panel workspace, Panel sidebar, Label status, Func<Task> action)
+    {
+        workspace.Enabled = sidebar.Enabled = false;
+        form.UseWaitCursor = true;
+        try { await action(); }
+        catch (SqlException ex) { status.Text = "Ошибка SQL Server. " + ex.Message.Split('\n')[0]; }
+        catch (InvalidOperationException ex) { status.Text = ex.Message; }
+        finally
+        {
+            form.UseWaitCursor = false;
+            workspace.Enabled = sidebar.Enabled = true;
+        }
+    }
+
+    internal static void Save(Form owner, string file, string filter, string content, Label status)
+    {
+        using var dialog = new SaveFileDialog { FileName = file, Filter = filter, AddExtension = true };
+        if (dialog.ShowDialog(owner) != DialogResult.OK)
+            return;
+        try
+        {
+            File.WriteAllText(dialog.FileName, content, new UTF8Encoding(true));
+            status.Text = "Файл сохранён.";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            status.Text = "Файл не сохранён. " + ex.Message;
+        }
+    }
+
+    internal static string CsvCell(string value)
+    {
+        if (value.TrimStart().FirstOrDefault() is '=' or '+' or '-' or '@')
+            value = "'" + value;
+        return "\"" + value.Replace("\"", "\"\"") + "\"";
+    }
+}
